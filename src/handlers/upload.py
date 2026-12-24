@@ -132,6 +132,11 @@ async def cb_go(callback: CallbackQuery, session):
     await show(callback.message, f"{text}\n{escape(file['name'])}", keyboards.rows([keyboards.button(f"Открыть {title}", f"p:{printer}")]))
 
 
+@router.callback_query()
+async def old_button(callback: CallbackQuery):
+    await callback.answer("Это кнопка прежней версии бота. Откройте ферму заново: /farm", show_alert=True)
+
+
 @router.message()
 async def anything_else(message: Message):
     await message.answer("Открыть ферму: /farm\nУведомления: /settings\nПечать: просто пришлите файл .gcode")

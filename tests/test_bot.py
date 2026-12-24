@@ -160,6 +160,12 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.write(OWNER, "/farm")
         self.assertEqual(self.telegram.text().count("снимите деталь"), 1)
 
+    async def test_buttons_of_the_previous_bot_do_nothing_and_say_so(self):
+        for data in ("cancel_2", "pause_1", "status_all", "main_menu"):
+            await self.press(OWNER, data)
+            self.assertIn("прежней версии", self.telegram.calls[-1].text)
+        self.command.assert_not_awaited()
+
     # --- стол
 
     async def check(self, result, press="bed:2"):

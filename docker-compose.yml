@@ -11,7 +11,7 @@ services:
     networks:
       - default
       - mes
-    mem_limit: 192m
+    mem_limit: 320m
     logging:
       options: {max-size: "5m", max-file: "3"}
 

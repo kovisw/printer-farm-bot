@@ -1,61 +1,53 @@
 import asyncio
 import logging
-import os
-import sys
 
+import aiohttp
 from aiogram import Bot, Dispatcher
-from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
+from aiogram.types import BotCommand
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from src.config import ALLOWED_USERS, BOT_TOKEN, DATA_DIR, MES_URL, OWNER_ID, TG_PROXY
+from src.handlers import farm, people, upload
+from src.middlewares.access import AccessMiddleware
+from src.services.monitor import Monitor
+from src.services.notifier import Notifier
+from src.storage import Storage
 
-from src.config import BOT_TOKEN
-from src.middlewares.auth import AuthMiddleware
-from src.handlers import chat, upload, control, menu
-from src.services.monitor import monitor_printers_background
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
+
+def build(bot, session, storage):
+    notifier = Notifier(bot, session, storage)
+    dispatcher = Dispatcher(session=session, store=storage, notifier=notifier)
+    access = AccessMiddleware(storage)
+    dispatcher.message.outer_middleware(access)
+    dispatcher.callback_query.outer_middleware(access)
+    # upload последним: он отвечает на всё, что не подошло другим
+    for module in (farm, people, upload):
+        dispatcher.include_router(module.router)
+    return dispatcher, notifier
+
+
 async def main():
-    # провайдер на сервере режет api.telegram.org, поэтому телеграм тоже идет через прокси.
-    # по умолчанию тот же, что для gemini, можно задать отдельный TG_PROXY
-    tg_proxy = os.getenv("TG_PROXY") or os.getenv("GEMINI_PROXY")
-    session = None
-    if tg_proxy:
-        from aiogram.client.session.aiohttp import AiohttpSession
-        session = AiohttpSession(proxy=tg_proxy)
-        logger.info(f"Telegram-сессия идёт через прокси: {tg_proxy}")
-    bot = Bot(
-        token=BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-        session=session,
-    )
-    dp = Dispatcher()
+    if not BOT_TOKEN or not OWNER_ID:
+        raise SystemExit("Заполните BOT_TOKEN и USER_ID в .env")
+    storage = Storage(DATA_DIR / "bot.json", OWNER_ID, ALLOWED_USERS)
+    bot = Bot(BOT_TOKEN, session=AiohttpSession(proxy=TG_PROXY) if TG_PROXY else None,
+              default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    async with aiohttp.ClientSession() as session:
+        dispatcher, notifier = build(bot, session, storage)
+        await bot.set_my_commands([BotCommand(command="farm", description="Ферма"),
+                                   BotCommand(command="settings", description="Уведомления")])
+        watcher = asyncio.create_task(Monitor(session, storage, notifier).run())
+        logger.info("Бот запущен, MES %s", "подключена" if MES_URL else "не подключена")
+        try:
+            await dispatcher.start_polling(bot)
+        finally:
+            watcher.cancel()
 
-    dp.message.outer_middleware(AuthMiddleware())
-    dp.callback_query.outer_middleware(AuthMiddleware())
-
-    # menu последним, в нем fallback на все сообщения
-    dp.include_router(chat.router)
-    dp.include_router(upload.router)
-    dp.include_router(control.router)
-    dp.include_router(menu.router)
-
-    asyncio.create_task(monitor_printers_background(bot))
-
-    logger.info("Бот запущен")
-    await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    # для запуска на винде при отладке
-    if os.name == 'nt':
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    
-    try:
-        asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("Бот остановлен.")
+    asyncio.run(main())

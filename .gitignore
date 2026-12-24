@@ -2,6 +2,9 @@
 .env
 sing-box-config.json
 
+# люди и настройки
+data/
+
 # python
 venv/
 .venv/

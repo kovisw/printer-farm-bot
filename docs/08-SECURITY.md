@@ -2,10 +2,11 @@
 
 ## Уровни защиты
 
-### 1. Telegram-бот — AuthMiddleware
-- Владелец (`USER_ID=<YOUR_TELEGRAM_ID>`) авторизован автоматически через `.env`
-- Другие пользователи получают доступ по коду из `ACCESS_CODE` в `.env`
-- Авторизация хранится in-memory (`AUTH_USERS` set) — при перезапуске контейнера сбрасывается
+### 1. Telegram-бот — AccessMiddleware
+- Доступ по списку. Владелец из `USER_ID` в списке всегда, `ALLOWED_USERS` добавляются при запуске
+- Остальные нажимают `/start`, владелец получает запрос с кнопками «Пустить» и «Отказать». Кода доступа больше нет
+- Список хранится в `data/bot.json` и переживает перезапуск. Убрать человека: «Доступ» на экране фермы
+- После отказа бот человеку не отвечает. В группах бот не работает
 - Middleware зарегистрирован глобально на уровне Dispatcher (message + callback_query)
 
 ### 2. Caddy — IP allowlist
@@ -56,12 +57,11 @@
 | Секрет | Где хранится | Никогда не хранить в |
 |--------|-------------|---------------------|
 | BOT_TOKEN | `.env` на atlas | Git, логах, чатах |
-| GEMINI_API_KEY | `.env` на atlas | Git, логах |
 | USER_ID | `.env` на atlas | — |
 | WG Private Key | `/etc/wireguard/wg0.conf` | Git, docs (только PublicKey) |
 | VLESS UUID | `sing-box-config.json` | Публичных docs |
 | SSH ключи | `~/.ssh/` | Git |
-| Код доступа бота | `.env` (`ACCESS_CODE`) | — |
+| Люди с доступом | `data/bot.json` в томе `bot_data` | Git, чатах |
 
 ## Политика «Не замусорить сервер»
 

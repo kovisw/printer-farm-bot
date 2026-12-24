@@ -1,112 +1,137 @@
-import os
-import time
-import logging
-import urllib.parse
-import aiohttp
-from aiogram import Router, F, Bot
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+"""Файл .gcode можно прислать в любой момент, бот сам спросит, куда его."""
 
-from src.config import PRINTERS
-from src.client.moonraker import fetch_printer_data, upload_gcode_file, start_gcode_print
+from html import escape
+import logging
+from pathlib import Path
+import re
+import secrets
+from tempfile import TemporaryDirectory
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import CallbackQuery, Message
+
+from src import keyboards, texts
+from src.client import mes, moonraker
+from src.config import MES_URL, PRINTERS
+from src.handlers.common import show
 
 logger = logging.getLogger(__name__)
 router = Router()
+LIMIT = 20 * 1024 * 1024
+files = {}      # ключ кнопок: файл. После перезапуска бота файл присылают заново
 
-class UploadGcode(StatesGroup):
-    waiting_for_file = State()
 
-@router.callback_query(F.data.startswith("up_") | F.data.startswith("upprint_"))
-async def cb_prepare_upload(callback: CallbackQuery, state: FSMContext):
-    action, printer_id = callback.data.split("_")
-    auto_print = (action == "upprint")
-    printer = PRINTERS.get(printer_id)
-    if not printer:
+@router.message(F.document)
+async def on_file(message: Message):
+    document = message.document
+    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", document.file_name or "").lstrip(".")
+    if not name.lower().endswith(".gcode"):
+        return await message.answer("Я печатаю только файлы <b>.gcode</b>.")
+    if (document.file_size or 0) > LIMIT:
+        return await message.answer("Файл больше 20 МБ, Telegram такой боту не отдаёт. Загрузите его через MES или Fluidd.")
+    while len(files) >= 50:
+        files.pop(next(iter(files)))
+    token = secrets.token_hex(4)
+    files[token] = {"id": document.file_id, "name": name, "owner": message.from_user.id}
+    await message.answer(f"📄 <b>{escape(name)}</b>\nНа какой принтер?", reply_markup=keyboards.choose_printer(token))
+
+
+async def find(callback):
+    action, token, *rest = callback.data.split(":")
+    file = files.get(token)
+    if file is None or file["owner"] != callback.from_user.id:
+        await callback.answer("Этот файл я уже забыл. Пришлите его ещё раз.", show_alert=True)
+        return action, token, None, None
+    return action, token, rest[0] if rest else None, file
+
+
+@router.callback_query(F.data.startswith("forget:"))
+async def cb_forget(callback: CallbackQuery):
+    files.pop(callback.data.split(":")[1], None)
+    await callback.answer()
+    await show(callback.message, "Хорошо, ничего не запускаю.", None)
+
+
+@router.callback_query(F.data.startswith("to:"))
+async def cb_printer(callback: CallbackQuery):
+    _, token, printer, file = await find(callback)
+    if file:
+        await callback.answer()
+        await show(callback.message, f"📄 <b>{escape(file['name'])}</b>\nПринтер: {texts.name(printer)}",
+                   keyboards.choose_action(token, printer))
+
+
+@router.callback_query(F.data.startswith("load:") | F.data.startswith("print:"))
+async def cb_upload(callback: CallbackQuery, bot: Bot, session):
+    action, token, printer, file = await find(callback)
+    if not file:
         return
-    
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-        data = await fetch_printer_data(session, printer["name"], printer["ip"])
-        
-    if data.get("status") == "online":
+    title, snapshot = texts.name(printer), await moonraker.read(session, printer)
+    if not snapshot.online:
+        return await callback.answer(f"{title}: нет связи", show_alert=True)
+    if snapshot.busy and (action == "print" or snapshot.filename == file["name"]):
+        return await callback.answer(f"{title} сейчас печатает" + (" этот файл" if action == "load" else ""), show_alert=True)
+    await callback.answer()
+    await show(callback.message, f"⏳ Загружаю на {title}…\n{escape(file['name'])}", None)
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "file.gcode"
         try:
-            p_state = data["data"]["result"]["status"]["print_stats"]["state"]
-            if p_state in ("printing", "paused"):
-                await callback.answer("❌ Принтер сейчас занят!", show_alert=True)
-                return
-        except KeyError:
-            pass
-    else:
-        await callback.answer("❌ Принтер недоступен!", show_alert=True)
-        return
-        
-    await state.update_data(printer_id=printer_id, auto_print=auto_print, timestamp=time.time())
-    await state.set_state(UploadGcode.waiting_for_file)
-    
-    mode = "загрузки и печати" if auto_print else "загрузки"
-    await callback.message.edit_text(
-        f"Отправьте файл .gcode для {mode} на {printer['name']} в течение 1 минуты.", 
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="upload_cancel")]])
-    )
+            await bot.download(file["id"], path)
+            problem = await moonraker.upload(session, printer, path, file["name"])
+        except (TelegramAPIError, *moonraker.ERRORS) as error:
+            logger.warning("Файл из Telegram: %s", type(error).__name__)
+            problem = "не удалось скачать файл из Telegram"
+    if problem:
+        return await show(callback.message, f"⚠️ <b>Не загрузилось на {title}</b>\n{escape(problem)}",
+                          keyboards.choose_action(token, printer))
+    if action == "load":
+        files.pop(token, None)
+        return await show(callback.message, f"✅ <b>Файл на {title}</b>\n{escape(file['name'])}", None)
+    file["loaded"] = printer
+    await ask_launch(callback.message, token, printer, file, session)
 
-@router.callback_query(UploadGcode.waiting_for_file, F.data == "upload_cancel")
-async def cb_upload_cancel(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    from src.handlers.menu import get_main_menu
-    await callback.message.edit_text("Загрузка отменена.", reply_markup=get_main_menu())
 
-@router.message(UploadGcode.waiting_for_file, F.document, F.document.file_name.endswith(".gcode"))
-async def handle_gcode(message: Message, state: FSMContext, bot: Bot):
-    data = await state.get_data()
-    from src.handlers.menu import get_main_menu
-    
-    if time.time() - data.get("timestamp", 0) > 60:
-        await state.clear()
-        await message.answer("⏳ Время ожидания вышло. Пожалуйста, начните заново.", reply_markup=get_main_menu())
-        return
-        
-    if message.document.file_size > 20 * 1024 * 1024:
-        await message.answer("❌ Файл слишком большой! Лимит Telegram 20 МБ.")
-        return
-        
-    printer_id = data["printer_id"]
-    auto_print = data["auto_print"]
-    printer = PRINTERS[printer_id]
-    
-    file_id = message.document.file_id
-    file_name = message.document.file_name
-    
-    await message.answer(f"Скачиваю файл {file_name} и загружаю на {printer['name']}...")
-    
-    file = await bot.get_file(file_id)
-    file_path = f"{file_id}_{file_name}"
-    
+async def ask_launch(message, token, printer, file, session):
+    """Перед запуском человек смотрит на стол. Занятый стол и стол без пластины не запускаем."""
+    title, result = texts.name(printer), "unclear"
+    text = f"📷 <b>{title}: стол чистый?</b>\nПосмотрите на фото и запускайте."
     try:
-        await bot.download_file(file.file_path, file_path)
-        
-        status = await upload_gcode_file(printer["ip"], file_path, file_name)
-        if status == 201:
-            if auto_print:
-                start_status = await start_gcode_print(printer["ip"], file_name)
-                if start_status == 200:
-                    await message.answer(f"🚀 Печать файла {file_name} на {printer['name']} успешно запущена!", reply_markup=get_main_menu())
-                else:
-                    await message.answer(f"Файл загружен, но ошибка запуска печати: {start_status}", reply_markup=get_main_menu())
-            else:
-                await message.answer(f"✅ Файл {file_name} успешно загружен на {printer['name']}.", reply_markup=get_main_menu())
-        else:
-            await message.answer(f"Ошибка загрузки на {printer['name']}: HTTP {status}", reply_markup=get_main_menu())
-    except Exception as e:
-        await message.answer(f"Ошибка при загрузке: {e}", reply_markup=get_main_menu())
-    finally:
-        await state.clear()
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception as ex:
-                logger.error(f"Не удалось удалить временный файл {file_path}: {ex}")
+        if not MES_URL:
+            raise mes.MesError("не подключена")
+        check = await mes.bed_check(session, title)
+        photo, result, text = check["photo"], check["result"], texts.bed(title, check)
+    except mes.MesError:
+        photo = await moonraker.photo(session, printer)
+    if not photo:
+        text = f"🟡 <b>{title}: камера не ответила</b>\nЗапускайте, только если стоите у принтера и видите чистый стол."
+    await show(message, f"{text}\n\nФайл: {escape(file['name'])}",
+               keyboards.launch(token, printer, result in ("clean", "unclear")), photo)
 
-@router.message(F.document, F.document.file_name.endswith(".gcode"))
-async def handle_gcode_no_state(message: Message):
-    # если файл прислали просто так, без выбора принтера
-    await message.answer("Сначала зайдите в меню нужного принтера и выберите 'Загрузить файл' или 'Загрузить и печатать'.")
+
+@router.callback_query(F.data.startswith("look:"))
+async def cb_look(callback: CallbackQuery, session):
+    _, token, printer, file = await find(callback)
+    if file:
+        await callback.answer("Смотрю на стол…")
+        await ask_launch(callback.message, token, printer, file, session)
+
+
+@router.callback_query(F.data.startswith("go:"))
+async def cb_go(callback: CallbackQuery, session):
+    _, token, printer, file = await find(callback)
+    if not file:
+        return
+    title, snapshot = texts.name(printer), await moonraker.read(session, printer)
+    if not snapshot.online or snapshot.busy or file.get("loaded") != printer:
+        return await callback.answer(f"{title} сейчас занят или без связи. Ничего не запускал.", show_alert=True)
+    files.pop(token, None)      # второе нажатие не должно запустить печать ещё раз
+    await callback.answer("Запускаю…")
+    problem = await moonraker.start(session, printer, file["name"])
+    text = f"⚠️ <b>{title}: не запустилось</b>\n{escape(problem)}" if problem else f"🚀 <b>{title}: печать запущена</b>"
+    await show(callback.message, f"{text}\n{escape(file['name'])}", keyboards.rows([keyboards.button(f"Открыть {title}", f"p:{printer}")]))
+
+
+@router.message()
+async def anything_else(message: Message):
+    await message.answer("Открыть ферму: /farm\nУведомления: /settings\nПечать: просто пришлите файл .gcode")

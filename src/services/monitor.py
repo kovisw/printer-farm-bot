@@ -1,80 +1,142 @@
-import asyncio
-import logging
-from aiogram import Bot
+"""Следит за принтерами и решает, о чём написать.
 
-from src.config import PRINTERS, POLL_INTERVAL, USER_ID
-from src.client.moonraker import get_all_printers_data
+Окончание печати берём из истории Moonraker, а не из смены состояния: так ничего не теряется,
+если бот перезапустили или печать кончилась между опросами.
+"""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime
+import logging
+import time
+
+from src.client import mes, moonraker
+from src.config import MES_URL, OFFLINE_SECONDS, POLL_SECONDS, PRINTERS, TZ
 
 logger = logging.getLogger(__name__)
 
-# последнее известное состояние, алерт шлется только при смене
-previous_states = {p["name"]: "unknown" for p in PRINTERS.values()}
+IMPORTANT = {"feed", "error", "fault", "no_filament"}
+BROKEN = ("error", "shutdown")
+REASONS = {
+    "klippy_shutdown": "Klipper остановился во время печати",
+    "klippy_disconnect": "пропала связь с Klipper во время печати",
+    "interrupted": "принтер выключился или перезагрузился во время печати",
+}
+OLD = 12 * 3600     # о печати, которая кончилась раньше, писать уже поздно
 
-async def monitor_printers_background(bot: Bot):
-    logger.info("Мониторинг принтеров запущен")
-    while True:
+
+@dataclass
+class Event:
+    kind: str
+    printer: str
+    filename: str = ""
+    seconds: float = 0.0
+    when: float = 0.0
+    detail: str = ""
+    was_busy: bool = False
+
+    @property
+    def important(self):
+        return self.kind in IMPORTANT or self.kind == "offline" and self.was_busy
+
+
+def step(printer, before, snapshot, now):
+    """Сравнить прошлое состояние с новым. Возвращает (что запомнить, список событий)."""
+    if before is None:
+        before = {"job": "", "job_status": "", "phase": "", "file": "", "lost": None, "told": False}
+    after, events = dict(before), []
+    if not snapshot.online:
+        after["lost"] = before["lost"] or now
+        if now - after["lost"] >= OFFLINE_SECONDS and not before["told"]:
+            after["told"] = True
+            busy = before["phase"] in ("printing", "paused")
+            events.append(Event("offline", printer, before["file"] if busy else "", when=after["lost"], was_busy=busy))
+        return after, events
+    if before["told"]:
+        events.append(Event("online", printer, seconds=now - before["lost"]))
+    after.update(lost=None, told=False, job=snapshot.job, job_status=snapshot.job_status,
+                 phase=snapshot.state, file=snapshot.filename)
+
+    if not before["phase"]:
+        return after, events        # первая встреча с принтером: прошлое не пересказываем
+    ended = snapshot.job and snapshot.job_status not in ("", "in_progress")
+    if ended and (before["job"] != snapshot.job or before["job_status"] == "in_progress"):
+        if now - (snapshot.job_ended or now) < OLD:
+            kind = {"completed": "done", "cancelled": "cancelled"}.get(snapshot.job_status, "error")
+            detail = snapshot.message or REASONS.get(snapshot.job_status, "") if kind == "error" else ""
+            events.append(Event(kind, printer, snapshot.job_file, snapshot.job_seconds, snapshot.job_ended or now, detail))
+    if snapshot.state in BROKEN and before["phase"] not in BROKEN and not any(e.kind == "error" for e in events):
+        events.append(Event("fault", printer, detail=snapshot.message))
+    if snapshot.state == "paused" and before["phase"] != "paused":
+        events.append(Event("no_filament" if snapshot.filament is False else "paused", printer, snapshot.filename))
+    return after, events
+
+
+def sound(user, event, now):
+    """None: не писать. Иначе можно ли со звуком."""
+    if user["notify"] == "off" or user["notify"] == "important" and not event.important:
+        return None
+    hour = datetime.fromtimestamp(now, TZ).hour
+    night = user["quiet_night"] and (hour >= 23 or hour < 8)
+    return event.important or not night and event.kind not in ("online", "cancelled")
+
+
+class Monitor:
+    def __init__(self, session, storage, notifier):
+        self.session = session
+        self.storage = storage
+        self.notifier = notifier
+        self.snapshots = {}
+        self.mes_failed = False
+
+    async def run(self):
+        while True:
+            try:
+                await self.poll()
+            except Exception:
+                logger.exception("Опрос фермы")
+            await asyncio.sleep(POLL_SECONDS)
+
+    async def poll(self):
+        self.snapshots = await moonraker.read_all(self.session)
+        now, memory = time.time(), self.storage.data["printers"]
+        for printer, snapshot in self.snapshots.items():
+            state, events = step(printer, memory.get(printer), snapshot, now)
+            if state != memory.get(printer):
+                memory[printer] = state
+                self.storage.save()     # сначала запомнить, чтобы сбой отправки не повторял сообщение вечно
+            for event in events:
+                await self.notifier.event(event, now)
+        await self.notifier.refresh(self.notifier.refine(self.snapshots), now)
+        if MES_URL:
+            await self.poll_mes(now)
+
+    async def poll_mes(self, now):
         try:
-            printers_data = await get_all_printers_data()
-            alerts = []
-            
-            for p_data in printers_data:
-                name = p_data["name"]
-                prev_state = previous_states.get(name, "unknown")
-                
-                if p_data["status"] != "online":
-                    current_state = "offline"
-                else:
-                    try:
-                        current_state = p_data["data"]["result"]["status"]["print_stats"]["state"]
-                    except KeyError:
-                        current_state = "unknown"
-                
-                if prev_state != "unknown" and prev_state != current_state:
-                    if prev_state != "offline" and current_state == "offline":
-                        error_msg = p_data.get("error_msg", "Нет связи (таймаут)")
-                        alerts.append(f"🔌 <b>{name}</b> потерял связь (офлайн).\n⚠️ Ошибка: <code>{error_msg}</code>")
-                    elif prev_state == "offline" and current_state != "offline":
-                        alerts.append(f"🟢 <b>{name}</b> снова в сети.")
-                    elif current_state != "offline":
-                        if prev_state == "printing" and current_state in ("complete", "standby"):
-                            alerts.append(f"✅ <b>{name}</b> успешно завершил печать! Пора снять деталь.")
-                        elif current_state == "error":
-                            klipper_err = "Неизвестный сбой Klipper"
-                            try:
-                                klipper_err = p_data["data"]["result"]["status"].get("print_stats", {}).get("message", "Неизвестный сбой")
-                            except Exception:
-                                pass
-                            alerts.append(f"❌ <b>{name}</b> перешел в состояние ошибки!\n⚠️ Ошибка Klipper: <code>{klipper_err}</code>")
-                        elif prev_state == "printing" and current_state in ("paused", "cancelled"):
-                            state_rus = "приостановлена" if current_state == "paused" else "отменена"
-                            alerts.append(f"⚠️ <b>{name}</b>: печать {state_rus}.")
-                
-                previous_states[name] = current_state
-
-            if alerts:
-                logger.info(f"Сработал триггер изменений состояния принтеров: {alerts}")
-                
-                # без gemini: уведомления должны доходить, даже если прокси лежит
-                message_text = "<b>🔔 Уведомление фермы 3D-принтеров</b>\n\n"
-                message_text += "\n\n".join(alerts)
-                
-                message_text += "\n\n<b>🌡 Актуальные температуры:</b>\n"
-                for p_data in printers_data:
-                    p_name = p_data["name"]
-                    if p_data["status"] == "online":
-                        try:
-                            result = p_data["data"]["result"]["status"]
-                            bed_temp = result.get("heater_bed", {}).get("temperature", 0)
-                            ext_temp = result.get("extruder", {}).get("temperature", 0)
-                            message_text += f"- {p_name}: Экструдер {ext_temp:.1f}°C | Стол {bed_temp:.1f}°C\n"
-                        except Exception:
-                            message_text += f"- {p_name}: Ошибка чтения сенсоров\n"
-                    else:
-                        message_text += f"- {p_name}: 🔴 Недоступен\n"
-                
-                await bot.send_message(chat_id=USER_ID, text=message_text)
-                
-        except Exception as e:
-             logger.error(f"Ошибка в фоновом мониторинге: {e}")
-             
-        await asyncio.sleep(POLL_INTERVAL)
+            alerts = await mes.feed_alerts(self.session)
+            states = await mes.dispatch_states(self.session)
+        except mes.MesError as error:
+            if not self.mes_failed:
+                logger.warning("MES: %s", error)
+            self.mes_failed = True
+            return
+        self.mes_failed = False
+        by_name = {entry["name"]: printer for printer, entry in PRINTERS.items()}
+        seen = self.storage.data["mes_event"]
+        newest = max([alert["id"] for alert in alerts], default=seen or 0)
+        if newest != seen:
+            self.storage.data["mes_event"] = newest
+            self.storage.save()
+        for alert in sorted(alerts, key=lambda alert: alert["id"]):
+            if seen is not None and alert["id"] > seen and alert["printer"] in by_name:
+                await self.notifier.event(Event("feed", by_name[alert["printer"]], detail=alert["detail"]), now)
+        beds = self.storage.data["beds"]
+        for title, state in states.items():
+            # после «ОК» на экране принтера MES начинает отсчёт перед следующей работой
+            stage = "confirmed" if state in ("cooldown", "quiet") else "waiting" if state == "waiting_confirmation" else "other"
+            before = beds.get(title)
+            if title in by_name and before != stage:
+                beds[title] = stage
+                self.storage.save()
+                if before and stage == "confirmed":
+                    await self.notifier.bed(by_name[title])

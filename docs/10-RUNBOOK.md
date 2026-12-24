@@ -30,22 +30,20 @@ ssh kovis@192.168.1.204 'docker ps --filter name=caddy --format "{{.Status}}"'
 **1. Подготовка (локально на Windows):**
 ```powershell
 # Из папки проекта:
-scp -r bot.py src kovis@192.168.1.204:/home/kovis/printernaya/Bot/
+scp -r bot.py src Dockerfile docker-compose.yml requirements.txt kovis@192.168.1.204:/home/kovis/printernaya/Bot/
 ```
 
 **2. Пересборка (на atlas):**
 ```bash
 ssh kovis@192.168.1.204
 cd /home/kovis/printernaya/Bot
-docker compose down
-docker compose build --no-cache
-docker compose up -d
-docker logs -f 3dprinter_bot  # Ctrl+C после "Фоновый мониторинг принтеров запущен"
+docker compose up -d --build
+docker logs -f 3dprinter_bot  # Ctrl+C после «Бот запущен»
 ```
 
 **3. Верификация:**
 ```bash
-docker compose ps  # Оба сервиса Up
+docker compose ps  # bot Up
 docker logs 3dprinter_bot --tail 5  # Нет ошибок
 # Отправить /start в Telegram → меню должно появиться
 ```
@@ -53,13 +51,7 @@ docker logs 3dprinter_bot --tail 5  # Нет ошибок
 ### Обновление .env (секреты)
 ```bash
 scp .env kovis@192.168.1.204:/home/kovis/printernaya/Bot/.env
-ssh kovis@192.168.1.204 'cd /home/kovis/printernaya/Bot && docker compose restart bot'
-```
-
-### Обновление прокси-конфига
-```bash
-scp sing-box-config.json kovis@192.168.1.204:/home/kovis/printernaya/Bot/sing-box-config.json
-ssh kovis@192.168.1.204 'cd /home/kovis/printernaya/Bot && docker compose restart proxy'
+ssh kovis@192.168.1.204 'cd /home/kovis/printernaya/Bot && docker compose up -d bot'
 ```
 
 ### Обновление Fluidd

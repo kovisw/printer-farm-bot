@@ -1,19 +1,25 @@
-version: '3.8'
 services:
   bot:
     build: .
+    image: printer-farm-bot:local
     container_name: 3dprinter_bot
     restart: unless-stopped
-    depends_on:
-      - proxy
     env_file:
       - .env
-
-  proxy:
-    image: ghcr.io/sagernet/sing-box:latest
-    container_name: 3dprinter_proxy
-    restart: unless-stopped
-    command: run -c /etc/sing-box/config.json
     volumes:
-      - ./sing-box-config.json:/etc/sing-box/config.json
+      - bot_data:/app/data
+    networks:
+      - default
+      - mes
+    mem_limit: 192m
+    logging:
+      options: {max-size: "5m", max-file: "3"}
 
+volumes:
+  bot_data:
+
+networks:
+  # сеть MES, чтобы бот обращался к ней по имени. Без MES уберите её здесь и у бота
+  mes:
+    external: true
+    name: ${MES_NETWORK:-mes_default}

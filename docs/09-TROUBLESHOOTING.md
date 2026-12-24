@@ -23,12 +23,7 @@ nmap -sn 192.168.10.100-103
 
 **Причина:** Провайдер Ростелеком фильтрует `api.telegram.org`.
 
-**Решение:** Убедиться, что прокси-сайдкар работает:
-```bash
-docker ps --filter name=3dprinter_proxy
-docker logs 3dprinter_proxy --tail 20
-```
-Перезапуск: `docker compose restart proxy`
+**Решение:** Поднять прокси по [05-PROXY](05-PROXY.md) и указать его в `TG_PROXY`. С 30.11.2026 бот работает напрямую.
 
 ---
 
@@ -41,17 +36,13 @@ docker logs 3dprinter_proxy --tail 20
 
 ---
 
-### 4. Gemini API ошибки (403/429)
-**Симптомы:** ИИ-отчёты не генерируются, в логах `Error generating report from Gemini`.
-
-**Причины:**
-- Прокси не работает → проверить `docker logs 3dprinter_proxy`
-- Исчерпан лимит API ключа → подождать или сменить ключ
-- Геоблок сменился → проверить, что прокси-IP не в России
+### 4. Бот пишет «нет связи с MES» или «эта версия MES так не умеет»
+**Причины:** контейнер MES остановлен, бот не в сети `mes_default`, или MES старше версии с проверкой стола.
 
 **Проверка:**
 ```bash
-docker exec 3dprinter_bot python -c "import google.generativeai as genai; genai.configure(api_key='...'); print('OK')"
+docker network inspect mes_default --format '{{range .Containers}}{{.Name}} {{end}}'
+docker exec 3dprinter_bot python -c "from urllib.request import urlopen; print(urlopen('http://mes:8000/api/health').read())"
 ```
 
 ## 🟡 Типовые ошибки разработки
@@ -99,14 +90,8 @@ API_TIMEOUT = aiohttp.ClientTimeout(total=3.0, connect=1.5)
 
 ---
 
-### 10. Gemini streaming Rate Limits
-**Ошибка:** Потоковая генерация вызывает `TelegramRetryAfter` (429) — Telegram не даёт обновлять сообщение чаще 1 раза в секунду.
-
-**Решение (уже применено):** Минимальный интервал обновления 1.5 сек:
-```python
-if time.time() - last_edit > 1.5:
-    await message.edit_text(current_text + " ✍️...", ...)
-```
+### 10. Снято
+Относилось к чату с Gemini, его больше нет.
 
 ---
 

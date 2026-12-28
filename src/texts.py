@@ -120,8 +120,10 @@ def event(item, now):
     raise ValueError(item.kind)
 
 
-def bed(title, check):
+def bed(title, check, work=True):
     text = BED[check["result"]].format(name=title)
+    if not work:
+        return f"{text}\nОчередь MES пуста, подтверждать нечего.\n\nКамера: {escape(check['detail'])}"
     if check["result"] == "clean":
         return text + "\nПодтвердите, если согласны с фото."
     advice = {"occupied": "Уберите всё и проверьте ещё раз.", "no_plate": "Верните пластину и проверьте ещё раз.",

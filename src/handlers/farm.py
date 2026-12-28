@@ -2,6 +2,7 @@ from html import escape
 import time
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
@@ -98,13 +99,13 @@ async def cb_bed(callback: CallbackQuery, session, notifier):
     try:
         if not MES_URL:
             raise mes.MesError("MES не подключена")
-        check = await mes.bed_check(session, title)
+        check, work = await mes.bed_check(session, title), await mes.has_work(session, title)
     except mes.MesError as error:
         photo = await moonraker.photo(session, printer)
         text = f"📷 <b>{title}: стол сейчас</b>\nОценить и подтвердить нельзя: {escape(str(error))}."
         return await show(callback.message, text, keyboards.printer(printer, snapshot), photo)
-    await show(callback.message, texts.bed(title, check),
-               keyboards.bed(printer, keyboards.job_number(snapshot), check["result"]), check["photo"])
+    markup = keyboards.bed(printer, keyboards.job_number(snapshot), check["result"]) if work else keyboards.printer(printer, snapshot)
+    await show(callback.message, texts.bed(title, check, work), markup, check["photo"])
 
 
 @router.callback_query(F.data.startswith("bedok:") | F.data.startswith("bedno:"))
@@ -112,8 +113,16 @@ async def cb_bed_answer(callback: CallbackQuery, session):
     answer, printer, number = callback.data.split(":")
     title, clean = PRINTERS[printer]["name"], answer == "bedok"
     snapshot = await moonraker.read(session, printer)
-    if snapshot.busy or not snapshot.online or keyboards.job_number(snapshot) != number:
-        return await callback.answer("Фото устарело: на принтере уже другая печать или нет связи.", show_alert=True)
+    late = ("Нет связи с принтером. Ответ не принят." if not snapshot.online else
+            "Печать уже идёт, подтверждать стол не нужно." if snapshot.busy else
+            "После этого фото была другая печать. Проверьте стол ещё раз." if keyboards.job_number(snapshot) != number else "")
+    if late:
+        await callback.answer(late, show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=keyboards.printer(printer, snapshot))
+        except TelegramBadRequest:
+            pass        # кнопки уже убраны или сообщение слишком старое
+        return
     try:
         await mes.answer_bed(session, title, clean)
     except mes.MesError as error:

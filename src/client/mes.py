@@ -45,5 +45,12 @@ async def dispatch_states(session):
     return {printer["id"]: (printer.get("dispatch") or {}).get("state") for printer in printers}
 
 
+async def has_work(session, name):
+    """Есть ли в очереди работа, которую MES может начать на этом принтере. Без неё подтверждать стол незачем."""
+    jobs = (await call(session, "GET", "/api/queue"))["jobs"]
+    return any(job["state"] == "queued" and job["preferred_printer"] in (None, name)
+               or job["state"] in ("staging", "staged") and job["printer"] == name for job in jobs)
+
+
 async def feed_alerts(session):
     return (await call(session, "GET", "/api/logs?category=print&q=feed_lost&limit=20"))["events"]

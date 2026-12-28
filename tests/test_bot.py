@@ -168,10 +168,11 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     # --- стол
 
-    async def check(self, result, press="bed:2"):
+    async def check(self, result, press="bed:2", work=True):
         self.snapshot = IDLE
         answer = {"result": result, "detail": "причина", "photo": b"bed"}
-        with patch.object(farm, "MES_URL", "http://mes"), patch.object(mes, "bed_check", AsyncMock(return_value=answer)):
+        with patch.object(farm, "MES_URL", "http://mes"), patch.object(mes, "bed_check", AsyncMock(return_value=answer)), \
+                patch.object(mes, "has_work", AsyncMock(return_value=work)):
             await self.press(OWNER, press)
 
     async def test_doubtful_bed_can_be_confirmed_and_a_bad_one_cannot(self):
@@ -179,6 +180,24 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             await self.check(result)
             self.assertEqual("bedok:2:0002A8" in self.telegram.buttons(), allowed, result)
             self.assertIn("bedno:2:0002A8", self.telegram.buttons())
+
+    async def test_bed_is_only_shown_when_the_queue_has_nothing_to_start(self):
+        for result in ("clean", "unclear", "occupied"):
+            await self.check(result, work=False)
+            self.assertFalse([b for b in self.telegram.buttons() if b.startswith(("bedok", "bedno"))], result)
+            self.assertIn("подтверждать нечего", self.telegram.text())
+
+    async def test_late_answer_says_why_and_takes_the_buttons_away(self):
+        other = replace(IDLE, job="0002A9:2")
+        for snapshot, reason in ((PRINTING, "Печать уже идёт"), (Snapshot(), "Нет связи с принтером"), (other, "другая печать")):
+            self.snapshot = snapshot
+            with patch.object(mes, "answer_bed", AsyncMock()) as answer:
+                await self.press(OWNER, "bedok:2:0002A8", photo=True)
+            answer.assert_not_awaited()
+            said = next(c for c in self.telegram.calls[-2:] if type(c).__name__ == "AnswerCallbackQuery")
+            self.assertIn(reason, said.text)
+            self.assertEqual(self.telegram.names()[-1], "EditMessageReplyMarkup")
+            self.assertFalse([b for b in self.telegram.buttons() if b and b.startswith("bed") and b != "bed:2"])
 
     async def test_answer_goes_to_the_mes_only_for_the_photographed_print(self):
         self.snapshot = IDLE
@@ -242,12 +261,45 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.telegram.calls, [])
             alerts.return_value = [alert, {**alert, "id": 8}]
             states.return_value = {"PRN-02": "cooldown"}
+            self.enterContext(patch.object(mes, "has_work", AsyncMock(return_value=True)))
             for _ in range(3):
                 await monitor.poll_mes(NOW)
         said = [call.caption for call in self.telegram.calls if call.chat_id == OWNER]
         self.assertEqual(len(said), 2)
         self.assertIn("пластик не идёт", said[0])
         self.assertIn("нет пластины", said[1])
+
+    async def confirm_on_screen(self, result, work):
+        answer = AsyncMock(return_value={"result": result, "detail": "причина", "photo": b"x"})
+        with patch.object(mes, "bed_check", answer), patch.object(mes, "has_work", AsyncMock(side_effect=[work])):
+            await self.notifier.bed("2")
+        return answer
+
+    async def test_manual_printing_brings_no_bed_photos(self):
+        for result in ("clean", "unclear", "occupied", "no_plate"):
+            check = await self.confirm_on_screen(result, False)
+            check.assert_not_awaited()
+        await self.confirm_on_screen("unclear", mes.MesError("нет связи с MES"))
+        self.assertEqual(self.telegram.calls, [])
+
+    async def test_before_a_job_from_the_queue_only_a_doubt_is_told(self):
+        await self.confirm_on_screen("clean", True)
+        self.assertEqual(self.telegram.calls, [])
+        for result in ("unclear", "occupied", "no_plate"):
+            self.telegram.calls.clear()
+            await self.confirm_on_screen(result, True)
+            self.assertEqual({call.chat_id for call in self.telegram.calls}, {OWNER, FRIEND}, result)
+            self.assertIn("bedno:2:0002A8", self.telegram.buttons())
+
+    async def test_work_is_a_job_this_printer_may_start(self):
+        def job(state, printer=None, preferred=None):
+            return {"state": state, "printer": printer, "preferred_printer": preferred}
+        for jobs, expected in (([], False), ([job("queued")], True), ([job("queued", preferred="PRN-02")], True),
+                               ([job("queued", preferred="PRN-01")], False), ([job("staged", "PRN-02")], True),
+                               ([job("staged", "PRN-03")], False), ([job("printing", "PRN-02")], False),
+                               ([job("failed", "PRN-02")], False)):
+            with patch.object(mes, "call", AsyncMock(return_value={"jobs": jobs})):
+                self.assertEqual(await mes.has_work(None, "PRN-02"), expected, jobs)
 
 
 class StepTest(unittest.TestCase):

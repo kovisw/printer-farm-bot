@@ -48,21 +48,27 @@ class Notifier:
         await self.send(recipients, texts.event(event, now), keyboards.event(event), photo)
 
     async def bed(self, printer):
-        """На экране принтера нажали «ОК»: показать стол, пока MES не начала следующую работу."""
+        """На экране нажали «ОК», и MES сейчас начнёт работу из очереди: показать стол, если камера не уверена.
+
+        Когда печать запускают руками, очередь пуста и фото не нужно.
+        """
         recipients = {int(user_id): False for user_id, user in list(self.storage.users.items()) if user["notify"] == "all"}
         if not recipients:
             return
         title = PRINTERS[printer]["name"]
         try:
+            if not await mes.has_work(self.session, title):
+                return
             check = await mes.bed_check(self.session, title)
         except mes.MesError as error:
             logger.warning("Проверка стола %s: %s", title, error)
             return
+        if check["result"] == "clean":
+            return
         snapshot = await moonraker.read(self.session, printer)
         if check["result"] in ("no_plate", "occupied"):
             recipients = dict.fromkeys(recipients, True)
-        await self.send(recipients, "На экране нажали «ОК».\n" + texts.bed(title, check) if check["result"] == "clean"
-                        else texts.bed(title, check) + "\nНа экране принтера уже нажали «ОК».",
+        await self.send(recipients, texts.bed(title, check) + "\nНа экране принтера уже нажали «ОК».",
                         keyboards.bed(printer, keyboards.job_number(snapshot), check["result"]), check["photo"])
 
     def refine(self, snapshots):
